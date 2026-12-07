@@ -1,1 +1,11 @@
+.codebuddy/
 Notes/
+*/src/data
+*/notes
+notes
+ops/
+logs/
+.venv/
+.python-version
+*.egg-info/
+requirements.lock
