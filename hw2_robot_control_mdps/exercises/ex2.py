@@ -4,7 +4,7 @@ import numpy as np
 def generate_quintic_spline_waypoints(start, end, num_points):
 
     """
-    TODO:
+    # TODO:
 
     Steps:
     1. Generate `num_points` linearly spaced time steps `s` between 0 and 1.
@@ -19,12 +19,19 @@ def generate_quintic_spline_waypoints(start, end, num_points):
     Returns:
         np.ndarray: Generated waypoints.
     """
-    raise NotImplementedError()
+    s = np.linspace(0.0, 1.0, num_points)
+    f_s = 10.0 * s**3 - 15.0 * s**4 + 6.0 * s**5
 
+    start = np.asarray(start, dtype=np.float64)
+    end = np.asarray(end, dtype=np.float64)
+
+    scale = f_s.reshape((num_points, ) + (1, ) * start.ndim)
+
+    return start + (end - start) * scale
 
 def pid_control(tracking_error_history, timestep, Kp=150.0, Ki=0.0, Kd=0.01):
     """
-    TODO:
+    # TODO:
     Compute the PID control signal based on the tracking error history.
     
     Steps:
@@ -44,5 +51,18 @@ def pid_control(tracking_error_history, timestep, Kp=150.0, Ki=0.0, Kd=0.01):
     Returns:
         np.ndarray: Control signal.
     """
-    raise NotImplementedError()
+    trac_history = np.asarray(tracking_error_history, dtype=np.float64)
+    if trac_history.size == 0:
+        return np.zeros_like(start)
+
+    error = history[-1]
+    integral = np.sum(trac_history, axis=0) * timestep
+
+    if trac_history.size > 1:
+        derivative = (trac_history[-1] - trac_history[-2]) / timestep
+    else:
+        derivative = np.zeros_like(error)
+
+    return Kp * error + Ki * integral + Kd * derivative
+    
             

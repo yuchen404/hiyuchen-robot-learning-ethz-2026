@@ -1,10 +1,12 @@
+from __future__ import annotations
+
 import numpy as np
 import mujoco
 
 
 def get_lemniscate_keypoint(t, a=0.2):
     """
-    TODO:
+    # TODO:
     Generate a set of keypoints using Lemniscate of Bernoulli (infinity sign) in the Y-Z plane.
         The formula is: y = a * cos(t) / (1 + sin(t)^2)
                         z = a * cos(t) * sin(t) / (1 + sin(t)^2)
@@ -18,7 +20,13 @@ def get_lemniscate_keypoint(t, a=0.2):
         y (float or np.ndarray): y coordinates of the keypoint on the lemniscate.
         z (float or np.ndarray): z coordinates of the keypoint on the lemniscate.
     """
-    raise NotImplementedError()
+    t = np.asarray(t, dtype = np.float64)
+    sin_t = np.sin(t)
+    denom = 1.0 + sin_t**2
+    y = a * np.cos(t) / denom
+    z = a * np.cos(t) * sin_t / denom
+    return y, z
+
 
 def build_keypoints(count=16, width=0.25, x_offset=0.3, z_offset=0.25):
     """TODO:
@@ -38,7 +46,11 @@ def build_keypoints(count=16, width=0.25, x_offset=0.3, z_offset=0.25):
     Returns:
         np.ndarray: Array of shape (count, 3) containing the generated keypoints.
     """
-    raise NotImplementedError()
+    t = np.linspace(0.0, 2.0 * np.pi, count, endpoint=False)
+    y, z = get_lemniscate_keypoint(t, a=width)
+    keypoints = np.stack([np.full_like(y, x_offset), y, z + z_offset], axis=-1,)
+    return keypoints
+    
 
 def ik_track(model, data, site_name, target_pos,
              damping=1e-3, pos_gain=2.0, dt=0.1, max_iters=2000):
@@ -82,11 +94,12 @@ def ik_track(model, data, site_name, target_pos,
         mujoco.mj_comPos(model, data)
 
         # TODO: compute end-effector position error
-        err_pos = ...
+        err_pos = target_pos - data.site(site_name).xpos
 
         # TODO: check if the 2-norm of the position error is within a small threshold (1e-3), if yes, break the loop
-        ...
-        
+        if np.linalg.norm(err_pos) < 1e-3:
+            break
+         
         # Get the Jacobian of the end-effector using mj_jacSite.
         jacp = np.zeros((3, num_joints)) # position Jacobian
         jacr = np.zeros((3, num_joints)) # orientation Jacobian
@@ -99,7 +112,9 @@ def ik_track(model, data, site_name, target_pos,
         # [pos_gain * err_pos, rot_gain * err_rot]. Since we are ignoring orientation tracking, you can set the rotational part of the weighted error to zero.
         # Instead of directly computing the matrix inverse (which can be numerically unstable), you should use np.linalg.solve to solve the 
         # linear system (J @ J^T + damping * I) x = weighted_err for x, and then compute qdot = J^T @ x. This is more stable and efficient than computing the inverse.
-        qdot = ...
+        damping_matrix = damping * np.eye(6)
+        weighted_err = np.hstack([pos_gain * err_pos, np.zeros(3)])
+        qdot = J.T @ np.linalg.solve(J @ J.T + damping_matrix, weighted_err)
 
         # optional clamp to avoid overshoot
         qdot = np.clip(qdot, -2.0, 2.0)

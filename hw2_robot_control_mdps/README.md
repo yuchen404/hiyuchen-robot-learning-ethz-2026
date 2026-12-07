@@ -41,6 +41,14 @@ Note that the tracking is done by purely teleporting the joint positions to the 
 3. We implemented a simple numerical IK solver. What are the advantages and disadvantages compared to an analytical IK solver?
 4. What are the limits of our IK solver compared to state-of-the-art IK solvers?
 
+```text
+Reference answers:
+1. When a grows, the keypoints move towards (and eventually beyond) the edge of the reachable workspace and of the joint limits, so the DLS iterations either converge to a boundary solution with a large residual or do not converge at all (measured on the default 16 keypoints: a=0.25 -> 16/16 converged, a=0.30 -> 12/16 with max error ~0.02 m, a=0.35 -> 12/16 with max error ~0.05 m).
+2. dt is the integration step of qpos += qdot * dt: if it is too large the first-order linearisation is no longer valid and the iteration overshoots, oscillates or even diverges; if it is too small the convergence becomes slow and max_iters may be exhausted before the 1e-3 tolerance is reached.
+3. A numerical solver is general (it works for any kinematic model and constraints such as joint limits or collisions are easy to add) but it is iterative, slower, sensitive to the initial guess and only finds a local solution, whereas an analytical solver is exact, fast and can enumerate all solutions but has to be derived per robot and becomes impractical for redundant or constrained arms.
+4. Our solver tracks position only (orientation is ignored), has no joint-limit, velocity or collision constraints, uses a fixed damping and a local first-order update, and does not exploit redundancy through null-space objectives, while state-of-the-art solvers (e.g. Pinocchio, mink) formulate IK as a constrained optimisation/QP with limits, multiple tasks and collision avoidance.
+```
+
 The theoretical questions require only short and direct answers. Each question is expected to have a 1-sentence answer.
 
 ## Examples of off-the-shelve IK solvers
@@ -132,6 +140,13 @@ Test different settings of the gains to be able to answer the following:
 2. How does $K_D$ mitigate the effect you saw above when increasing $K_P$?
 3. In what scenarios is a non-zero $K_I$ needed for the controller to perform well?
 
+```text
+Reference answers:
+1. Increasing K_P makes the controller react more aggressively, so the response overshoots and then oscillates around the waypoint, and with the 2 ms discrete step the loop can even become unstable (torque saturation, limit cycle) instead of settling.
+2. K_D adds a term proportional to the derivative of the error, i.e. it brakes before the target is reached: this extra damping reduces the overshoot and oscillation and increases the stability margin, which allows a larger K_P, although too much K_D amplifies noise and slows the response.
+3. A non-zero K_I is needed whenever a constant disturbance leaves a steady-state error that the proportional term alone cannot remove, e.g. gravity on the joints, friction, model/parameter mismatch or a constant payload offset (in our 0.02 rad step test with K_I = 0 the joint settled with a residual error of about 0.0024 rad).
+```
+
 There is no need to show these behavior changes in the video and you can just write down your answers in the video. Or say them out loud.
 The theoretical questions require only short and direct answers. Each question is expected to have a 1-sentence answer.
 
@@ -217,6 +232,21 @@ python scripts/evaluate_rand_targets.py --load_run=1 --checkpoint=500
 The simulation window will pop up. The robot will perform tracking for 10 episodes (each episode is set to 2 seconds). The final ee_tracking_error will be printed on our terminal, including an average value at the end of the 10 episodes. **Include these print outputs in your video.**
 The trained policy gets a full score if **Average final EE tracking error < 0.05**. If your policy converges properly, this should be easily achieved.
 
+```text
+Results:
+Final EE tracking error: 0.0090
+Final EE tracking error: 0.0064
+Final EE tracking error: 0.0106
+Final EE tracking error: 0.0184
+Final EE tracking error: 0.0095
+Final EE tracking error: 0.0481
+Final EE tracking error: 0.0140
+Final EE tracking error: 0.0481
+Final EE tracking error: 0.0023
+Final EE tracking error: 0.0275
+Average final EE tracking error: 0.0194
+```
+
 ### Theoretical questions (Bonus)
 Observe the robot's performance when deploying your trained policy. You can run the following code and compare the performance of your RL policy with the previously implemented PID controller:
 
@@ -225,6 +255,13 @@ python scripts/evaluate_trajectory.py --load_run=1 --checkpoint=500
 ```
 
 What difference can you observe when the robot is tracking the keypoints on the Lemniscate curve? To improve the performance of the RL policy, what changes can you make in the functions in ex3? Modify these functions (you can also change their arguments, and make corresponding changes in `env/so100_tracking_env.py`). Train another RL policy with your new environments and show the performance in the video, and explain how your changes impact the robot's performance. You can also make changes to the PPO hyperparameters (gamma, ent_coef, etc.). 
+
+```text
+Reference answers:
+1. Observation: the RL policy was trained on randomly sampled static targets, so on the Lemniscate it lags behind the moving keypoint, cuts the corners at the sharp turns and its error grows with the keypoint speed, whereas the PID controller (which re-solves IK for every waypoint) follows the geometric path much more closely but has no notion of the task reward.
+2. Changes: add the target velocity / next keypoint (or the previous action) to the observation, add a small action-smoothness or velocity penalty to the reward, and/or train with a curriculum in which the target moves along the curve; restricting the action space to the five moving joints is another cheap improvement.
+3. Effect: with the velocity information the policy can anticipate the motion instead of chasing it, and the smoothness penalty removes the jitter, which lowers the tracking error on the curve while keeping the static-target success rate; a smoother reward usually needs a slightly larger entropy coefficient (or more iterations) to keep exploring.
+```
 
 ## Deliverables
 1. **Video:** Video (.mp4) of the robot moving between the random targets, including the error printouts on your terminal **(< 30 s)**. If you completed the bonus question, include your answers to the theoretical questions, and performance of the new policy **(< 1 min)**.
