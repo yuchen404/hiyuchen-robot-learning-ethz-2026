@@ -37,15 +37,47 @@ class ObstaclePolicy(BasePolicy):
     (chunk_size * action_dim) and reshapes to (B, chunk_size, action_dim).
     """
 
-    def forward(self) -> torch.Tensor:
+    def __init__(
+        self, 
+        state_dim: int, 
+        action_dim: int, 
+        chunk_size: int,
+        d_model: int = 128,
+        depth: int = 2,
+    ) -> None:
+        super().__init__(state_dim=state_dim, action_dim=action_dim, chunk_size=chunk_size)
+
+        self.d_model = d_model
+        self.depth = depth
+
+        layers: list[nn.Module] = []
+        in_dim = state_dim
+        for _ in range(depth):
+            layers.append(nn.Linear(in_dim, d_model))
+            layers.append(nn.ReLU())
+            in_dim = d_model
+
+        layers.append(nn.Linear(in_dim, chunk_size * action_dim))
+        self.net = nn.Sequential(*layers)
+
+    def forward(self, state: torch.Tensor) -> torch.Tensor:
         """Return predicted action chunk of shape (B, chunk_size, action_dim)."""
-        raise NotImplementedError
+        batch_size = state.shape[0]
+        flat = self.net(state)
+        return flat.view(batch_size, self.chunk_size, self.action_dim)
 
     def compute_loss(self, state: torch.Tensor, action_chunk: torch.Tensor) -> torch.Tensor:
-        raise NotImplementedError
+        """
+            MSE between predicted action chunk and target action chunk
+        """
+        prediction = self.forward(state)
+        return torch.nn.functional.mse_loss(prediction, action_chunk)
 
     def sample_actions(self, state: torch.Tensor) -> torch.Tensor:
-        raise NotImplementedError
+        """
+            Sample actions from the policy (B, chunk_size, action_dim)
+        """
+        return self.forward(state)
 
 
 # TODO: Students implement MultiTaskPolicy here.
@@ -72,12 +104,18 @@ def build_policy(
     state_dim: int,
     action_dim: int,
     # TODO,
+    chunk_size: int = 16,
+    d_model: int = 128,
+    depth: int = 2,
 ) -> BasePolicy:
     if policy_type == "obstacle":
         return ObstaclePolicy(
             action_dim=action_dim,
             state_dim=state_dim,
             # TODO: Build with your chosen specifications
+            chunk_size=chunk_size,
+            d_model=d_model,
+            depth=depth,
         )
     if policy_type == "multitask":
         return MultiTaskPolicy(
