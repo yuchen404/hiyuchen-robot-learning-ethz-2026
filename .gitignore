@@ -2,6 +2,7 @@
 Notes/
 */src/data
 */notes
+*/datasets
 notes
 ops/
 logs/
@@ -9,3 +10,6 @@ logs/
 .python-version
 *.egg-info/
 requirements.lock
+
+*.pyc
+*.json
