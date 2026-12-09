@@ -3,13 +3,17 @@ Notes/
 */src/data
 */notes
 */datasets
+*/checkpoints
+
 notes
 ops/
 logs/
+
 .venv/
 .python-version
 *.egg-info/
 requirements.lock
+
 
 *.pyc
 *.json
