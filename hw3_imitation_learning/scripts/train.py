@@ -28,14 +28,14 @@ from hw3.model import BasePolicy, build_policy
 from torch.utils.data import DataLoader, random_split
 
 # TODO: Choose your own hyperparameters!
-EPOCHS = 200
+EPOCHS = 400
 BATCH_SIZE = 64
-LR = 1e-3
+LR = 5e-5
 WEIGHT_DECAY = 1e-4
 VAL_SPLIT = 0.1
 
-D_MODEL = 128
-DEPTH = 2
+D_MODEL = 256
+DEPTH = 3
 
 
 def train_one_epoch(
@@ -133,7 +133,11 @@ def main() -> None:
     parser.add_argument("--epochs", type=int, default=EPOCHS)
     parser.add_argument("--batch-size", type=int, default=BATCH_SIZE)
     parser.add_argument("--lr", type=float, default=LR)
-    parser.add_argument("--hidden-dim", type=int, default=D_MODEL)
+    parser.add_argument("--weight-decay", type=float, default=WEIGHT_DECAY)
+    parser.add_argument("--val-split", type=float, default=VAL_SPLIT)
+    parser.add_argument(
+        "--hidden-dim", "--hidden_dim", dest="hidden_dim", type=int, default=D_MODEL
+    )
     parser.add_argument("--depth", type=int, default=DEPTH)
     args = parser.parse_args()
 
@@ -172,17 +176,17 @@ def main() -> None:
     print(f"  state_dim={states.shape[1]}, action_dim={actions.shape[1]}")
 
     # ── train / val split ─────────────────────────────────────────────
-    n_val = max(1, int(len(dataset) * VAL_SPLIT))
+    n_val = max(1, int(len(dataset) * args.val_split))
     n_train = len(dataset) - n_val
     train_ds, val_ds = random_split(
         dataset, [n_train, n_val], generator=torch.Generator().manual_seed(args.seed)
     )
 
     train_loader = DataLoader(
-        train_ds, batch_size=BATCH_SIZE, shuffle=True, num_workers=0
+        train_ds, batch_size=args.batch_size, shuffle=True, num_workers=0
     )
     val_loader = DataLoader(
-        val_ds, batch_size=BATCH_SIZE, shuffle=False, num_workers=0
+        val_ds, batch_size=args.batch_size, shuffle=False, num_workers=0
     )
 
     # ── model ─────────────────────────────────────────────────────────
@@ -200,8 +204,12 @@ def main() -> None:
     print(f"Model parameters: {n_params:,}")
 
     # TODO: implement an optimizer and scheduler
-    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=WEIGHT_DECAY)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=EPOCHS, eta_min=1e-5)
+    optimizer = torch.optim.Adam(
+        model.parameters(), lr=args.lr, weight_decay=args.weight_decay
+    )
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=args.epochs, eta_min=1e-5
+    )
 
     # ── training loop ─────────────────────────────────────────────────
     best_val = float("inf")
@@ -231,7 +239,7 @@ def main() -> None:
     save_path = ckpt_dir / save_name
     save_path.parent.mkdir(parents=True, exist_ok=True)
 
-    for epoch in range(1, EPOCHS + 1):
+    for epoch in range(1, args.epochs + 1):
         train_loss = train_one_epoch(model, train_loader, optimizer, device)
         val_loss = evaluate(model, val_loader, device)
         scheduler.step()
@@ -250,12 +258,18 @@ def main() -> None:
                         "action_mean": normalizer.action_mean,
                         "action_std": normalizer.action_std,
                     },
+                    "d_model": args.hidden_dim,
+                    "depth": args.depth,
                     "chunk_size": args.chunk_size,
                     "policy_type": args.policy,
                     "state_keys": args.state_keys,
                     "action_keys": args.action_keys,
                     "state_dim": int(states.shape[1]),
                     "action_dim": int(actions.shape[1]),
+                    "batch_size": args.batch_size,
+                    "lr": args.lr,
+                    "weight_decay": args.weight_decay,
+                    "epochs": args.epochs,
                     "val_loss": val_loss,
                 },
                 save_path,
@@ -263,7 +277,7 @@ def main() -> None:
             tag = " ✓ saved"
 
         print(
-            f"Epoch {epoch:3d}/{EPOCHS} | "
+            f"Epoch {epoch:3d}/{args.epochs} | "
             f"train {train_loss:.6f} | val {val_loss:.6f}{tag}"
         )
 
