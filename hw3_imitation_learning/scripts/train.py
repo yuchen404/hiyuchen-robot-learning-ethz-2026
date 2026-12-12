@@ -14,11 +14,14 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
+import numpy as np
 import torch
 import zarr as zarr_lib
 from hw3.dataset import (
     Normalizer,
     SO100ChunkDataset,
+    build_valid_indices,
+    infer_goal_permutation_slices,
     load_and_merge_zarrs,
     load_zarr,
 )
@@ -139,6 +142,29 @@ def main() -> None:
         "--hidden-dim", "--hidden_dim", dest="hidden_dim", type=int, default=D_MODEL
     )
     parser.add_argument("--depth", type=int, default=DEPTH)
+    parser.add_argument(
+        "--dropout",
+        type=float,
+        default=0.1,
+        help="Dropout used by MultiTaskPolicy (ignored by ObstaclePolicy).",
+    )
+    parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=None,
+        help="Optional explicit checkpoint path (useful for grid search).",
+    )
+    parser.add_argument(
+        "--goal-permute",
+        action="store_true",
+        help="Enable multicube colour permutation augmentation (multitask only).",
+    )
+    parser.add_argument(
+        "--model-arch",
+        type=str,
+        default="cube_branch_mlp_fusion",
+        help="Metadata label written to the checkpoint (does not change the model).",
+    )
     args = parser.parse_args()
 
     torch.manual_seed(args.seed)
@@ -165,22 +191,65 @@ def main() -> None:
         )
     normalizer = Normalizer.from_data(states, actions)
 
-    dataset = SO100ChunkDataset(
-        states,
-        actions,
-        ep_ends,
-        chunk_size=args.chunk_size,
-        normalizer=normalizer,
-    )
-    print(f"Dataset: {len(dataset)} samples, chunk_size={args.chunk_size}")
-    print(f"  state_dim={states.shape[1]}, action_dim={actions.shape[1]}")
+    # Default path: identical to the existing no-augmentation implementation.
+    if not args.goal_permute:
+        dataset = SO100ChunkDataset(
+            states,
+            actions,
+            ep_ends,
+            chunk_size=args.chunk_size,
+            normalizer=normalizer,
+        )
+        print(f"Dataset: {len(dataset)} samples, chunk_size={args.chunk_size}")
+        print(f"  state_dim={states.shape[1]}, action_dim={actions.shape[1]}")
 
-    # ── train / val split ─────────────────────────────────────────────
-    n_val = max(1, int(len(dataset) * args.val_split))
-    n_train = len(dataset) - n_val
-    train_ds, val_ds = random_split(
-        dataset, [n_train, n_val], generator=torch.Generator().manual_seed(args.seed)
-    )
+        # ── train / val split ─────────────────────────────────────────
+        n_val = max(1, int(len(dataset) * args.val_split))
+        n_train = len(dataset) - n_val
+        train_ds, val_ds = random_split(
+            dataset,
+            [n_train, n_val],
+            generator=torch.Generator().manual_seed(args.seed),
+        )
+    else:
+        if args.policy != "multitask":
+            raise ValueError("--goal-permute is only supported for multitask policy")
+        if not args.state_keys:
+            raise ValueError("--goal-permute requires explicit --state-keys")
+        cube_slices, goal_slice = infer_goal_permutation_slices(
+            args.state_keys, args.zarr
+        )
+        all_indices = build_valid_indices(ep_ends, args.chunk_size)
+        rng = np.random.default_rng(args.seed)
+        shuffled = rng.permutation(len(all_indices))
+        n_val = max(1, int(len(all_indices) * args.val_split))
+        val_indices = all_indices[shuffled[:n_val]]
+        train_indices = all_indices[shuffled[n_val:]]
+        train_ds = SO100ChunkDataset(
+            states,
+            actions,
+            ep_ends,
+            chunk_size=args.chunk_size,
+            normalizer=normalizer,
+            indices=train_indices,
+            goal_permute=True,
+            cube_slices=cube_slices,
+            goal_slice=goal_slice,
+            seed=args.seed + 1,
+        )
+        val_ds = SO100ChunkDataset(
+            states,
+            actions,
+            ep_ends,
+            chunk_size=args.chunk_size,
+            normalizer=normalizer,
+            indices=val_indices,
+        )
+        print(
+            f"Goal permutation: enabled ({len(train_ds)} train / "
+            f"{len(val_ds)} val samples)"
+        )
+        print(f"  state_dim={states.shape[1]}, action_dim={actions.shape[1]}")
 
     train_loader = DataLoader(
         train_ds, batch_size=args.batch_size, shuffle=True, num_workers=0
@@ -198,13 +267,14 @@ def main() -> None:
         d_model=args.hidden_dim,
         depth=args.depth,
         chunk_size=args.chunk_size,
+        dropout=args.dropout,
     ).to(device)
 
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"Model parameters: {n_params:,}")
 
     # TODO: implement an optimizer and scheduler
-    optimizer = torch.optim.Adam(
+    optimizer = torch.optim.AdamW(
         model.parameters(), lr=args.lr, weight_decay=args.weight_decay
     )
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
@@ -212,76 +282,92 @@ def main() -> None:
     )
 
     # ── training loop ─────────────────────────────────────────────────
-    best_val = float("inf")
+    last_val_loss: float | None = None
 
     # Derive action space tag from action keys (e.g. "ee_xyz", "joints")
-    action_space = "unknown"
-    if args.action_keys:
-        for k in args.action_keys:
-            base = k.split("[")[0]  # strip column slices
-            if base != "action_gripper":
-                action_space = base.removeprefix("action_")
-                break
-
-    save_name = f"best_model_{action_space}_{args.policy}.pt"
-
-    n_dagger_eps = 0
-    for zp in zarr_paths:
-        z = zarr_lib.open_group(str(zp), mode="r")
-        n_dagger_eps += z.attrs.get("num_dagger_episodes", 0)
-    if n_dagger_eps > 0:
-        save_name = f"best_model_{action_space}_{args.policy}_dagger{n_dagger_eps}ep.pt"
-    # Default: checkpoints/<task>/
-    if "multi_cube" in str(args.zarr):
-        ckpt_dir = Path("./checkpoints/multi_cube")
+    # Checkpoint path: an explicit path is used by the grid-search script;
+    # otherwise keep the original automatic naming behavior.
+    if args.checkpoint is not None:
+        save_path = args.checkpoint
     else:
-        ckpt_dir = Path("./checkpoints/single_cube")
-    save_path = ckpt_dir / save_name
+        action_space = "unknown"
+        if args.action_keys:
+            for k in args.action_keys:
+                base = k.split("[")[0]  # strip column slices
+                if base != "action_gripper":
+                    action_space = base.removeprefix("action_")
+                    break
+
+        save_name = f"best_model_{action_space}_{args.policy}.pt"
+
+        n_dagger_eps = 0
+        for zp in zarr_paths:
+            z = zarr_lib.open_group(str(zp), mode="r")
+            raw_dagger = z.attrs.get("num_dagger_episodes", 0)
+            if isinstance(raw_dagger, (int, float)):
+                n_dagger_eps += int(raw_dagger)
+        if n_dagger_eps > 0:
+            save_name = (
+                f"best_model_{action_space}_{args.policy}_dagger{n_dagger_eps}ep.pt"
+            )
+        # Default: checkpoints/<task>/
+        if "multi_cube" in str(args.zarr):
+            ckpt_dir = Path("./checkpoints/multi_cube")
+        else:
+            ckpt_dir = Path("./checkpoints/single_cube")
+        save_path = ckpt_dir / save_name
     save_path.parent.mkdir(parents=True, exist_ok=True)
 
     for epoch in range(1, args.epochs + 1):
         train_loss = train_one_epoch(model, train_loader, optimizer, device)
         val_loss = evaluate(model, val_loader, device)
         scheduler.step()
-
-        tag = ""
-        if val_loss < best_val:
-            best_val = val_loss
-            torch.save(
-                {
-                    "epoch": epoch,
-                    "model_state_dict": model.state_dict(),
-                    "optimizer_state_dict": optimizer.state_dict(),
-                    "normalizer": {
-                        "state_mean": normalizer.state_mean,
-                        "state_std": normalizer.state_std,
-                        "action_mean": normalizer.action_mean,
-                        "action_std": normalizer.action_std,
-                    },
-                    "d_model": args.hidden_dim,
-                    "depth": args.depth,
-                    "chunk_size": args.chunk_size,
-                    "policy_type": args.policy,
-                    "state_keys": args.state_keys,
-                    "action_keys": args.action_keys,
-                    "state_dim": int(states.shape[1]),
-                    "action_dim": int(actions.shape[1]),
-                    "batch_size": args.batch_size,
-                    "lr": args.lr,
-                    "weight_decay": args.weight_decay,
-                    "epochs": args.epochs,
-                    "val_loss": val_loss,
-                },
-                save_path,
-            )
-            tag = " ✓ saved"
+        last_val_loss = val_loss
 
         print(
             f"Epoch {epoch:3d}/{args.epochs} | "
-            f"train {train_loss:.6f} | val {val_loss:.6f}{tag}"
+            f"train {train_loss:.6f} | val {val_loss:.6f}"
         )
 
-    print(f"\nBest val loss: {best_val:.6f}")
+    if last_val_loss is None:
+        raise ValueError("Training did not run; --epochs must be >= 1.")
+
+    # Save only the final epoch.  No best-validation checkpoint is kept.
+    checkpoint = {
+        "epoch": args.epochs,
+        "model_state_dict": model.state_dict(),
+        "optimizer_state_dict": optimizer.state_dict(),
+        "normalizer": {
+            "state_mean": normalizer.state_mean,
+            "state_std": normalizer.state_std,
+            "action_mean": normalizer.action_mean,
+            "action_std": normalizer.action_std,
+        },
+        "d_model": args.hidden_dim,
+        "depth": args.depth,
+        "dropout": args.dropout,
+        "model_arch": args.model_arch,
+        "context_branch": False,
+        "cube_latent_dim": 128,
+        "robot_latent_dim": 128,
+        "goal_cube_fusion_in": 512,
+        "chunk_size": args.chunk_size,
+        "policy_type": args.policy,
+        "state_keys": args.state_keys,
+        "action_keys": args.action_keys,
+        "state_dim": int(states.shape[1]),
+        "action_dim": int(actions.shape[1]),
+        "batch_size": args.batch_size,
+        "lr": args.lr,
+        "weight_decay": args.weight_decay,
+        "epochs": args.epochs,
+        "val_loss": last_val_loss,
+    }
+    if args.goal_permute:
+        checkpoint["goal_permute"] = True
+    torch.save(checkpoint, save_path)
+
+    print(f"\nLast val loss: {last_val_loss:.6f}")
     print(f"Checkpoint: {save_path}")
 
 
