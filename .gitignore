@@ -8,6 +8,8 @@ Notes/
 notes
 ops/
 logs/
+mylogs/
+*/backups/
 
 .venv/
 .python-version
