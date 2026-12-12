@@ -80,19 +80,198 @@ class ObstaclePolicy(BasePolicy):
         return self.forward(state)
 
 
-# TODO: Students implement MultiTaskPolicy here.
 class MultiTaskPolicy(BasePolicy):
-    """Goal-conditioned policy for the multicube scene."""
+    """MLP-fusion goal-conditioned policy.
 
-    def compute_loss(self, state: torch.Tensor, action_chunk: torch.Tensor) -> torch.Tensor:
-        raise NotImplementedError
+    The cube branch:
+      * encodes the three cubes with a shared cube encoder
+      * fuses the goal query with the flattened cube tokens into z_attn
+      * adds z_attn to every cube token
+      * encodes the updated tokens with cube_fusion into z_cube_branch
+
+    The robot branch encodes the end-effector relative to the selected target,
+    and the final fusion sees only z_cube_branch, z_robot and bin_rel.
+    """
+
+    CUBE_LATENT_DIM = 128
+    ROBOT_LATENT_DIM = 128
+
+    def __init__(
+        self,
+        state_dim: int,
+        action_dim: int,
+        chunk_size: int,
+        d_model: int = 256,
+        depth: int = 2,
+        dropout: float = 0.1,
+    ) -> None:
+        super().__init__(
+            state_dim=state_dim,
+            action_dim=action_dim,
+            chunk_size=chunk_size,
+        )
+        if depth < 1:
+            raise ValueError("depth must be >= 1")
+        if state_dim == 19:
+            self.cube_dim = 3
+        elif state_dim == 31:
+            self.cube_dim = 7
+        else:
+            raise ValueError(
+                "MultiTaskPolicy expects state_dim 19 (compact) or 31 "
+                f"(full cube), got {state_dim}"
+            )
+
+        self.d_model = d_model
+        self.depth = depth
+        self.dropout = dropout
+
+        # Current state layout:
+        #   ee(0:3), gripper(3:4), cubes(4:4+3*cube_dim),
+        #   goal_onehot, goal_pos
+        self.ee_slice = slice(0, 3)
+        self.gripper_slice = slice(3, 4)
+        self.cube_start = 4
+        self.cube_stop = self.cube_start + 3 * self.cube_dim
+        self.goal_slice = slice(self.cube_stop, self.cube_stop + 3)
+        self.goal_pos_slice = slice(self.cube_stop + 3, self.cube_stop + 6)
+        if self.goal_pos_slice.stop != state_dim:
+            raise ValueError(
+                f"State layout mismatch: state_dim={state_dim}, "
+                f"expected {self.goal_pos_slice.stop}"
+            )
+
+        cube_latent = self.CUBE_LATENT_DIM
+        robot_latent = self.ROBOT_LATENT_DIM
+
+        self.cube_enc = nn.Sequential(
+            nn.Linear(self.cube_dim, cube_latent),
+            nn.LayerNorm(cube_latent),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(cube_latent, cube_latent),
+            nn.LayerNorm(cube_latent),
+            nn.GELU(),
+        )
+
+        self.goal_enc = nn.Sequential(
+            nn.Linear(3, cube_latent),
+            nn.GELU(),
+            nn.Linear(cube_latent, cube_latent),
+        )
+
+        # [goal_query, flatten(cube_tokens)] -> z_attn
+        self.goal_cube_fusion = nn.Sequential(
+            nn.Linear(4 * cube_latent, 256),
+            nn.LayerNorm(256),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(256, cube_latent),
+            nn.LayerNorm(cube_latent),
+            nn.GELU(),
+        )
+
+        # flatten(cube_tokens + z_attn) -> z_cube_branch
+        self.cube_fusion = nn.Sequential(
+            nn.Linear(3 * cube_latent, 256),
+            nn.LayerNorm(256),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(256, cube_latent),
+            nn.LayerNorm(cube_latent),
+            nn.GELU(),
+        )
+
+        self.robot_enc = nn.Sequential(
+            nn.Linear(4, robot_latent),
+            nn.LayerNorm(robot_latent),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(robot_latent, robot_latent),
+            nn.LayerNorm(robot_latent),
+            nn.GELU(),
+        )
+
+        fusion_in = cube_latent + robot_latent + 3
+        layers: list[nn.Module] = []
+        in_dim = fusion_in
+        for _ in range(depth):
+            layers.extend(
+                [
+                    nn.Linear(in_dim, d_model),
+                    nn.LayerNorm(d_model),
+                    nn.GELU(),
+                    nn.Dropout(dropout),
+                ]
+            )
+            in_dim = d_model
+        self.fusion = nn.Sequential(*layers)
+        self.head = nn.Linear(d_model, chunk_size * action_dim)
+
+    def _split_state(
+        self, state: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        if state.ndim != 2:
+            raise ValueError(f"Expected state shape (B, D), got {tuple(state.shape)}")
+        if state.shape[1] != self.state_dim:
+            raise ValueError(
+                f"Expected state_dim={self.state_dim}, got {state.shape[1]}"
+            )
+
+        batch = state.shape[0]
+        ee = state[:, self.ee_slice]
+        gripper = state[:, self.gripper_slice]
+        cubes = state[:, self.cube_start : self.cube_stop].reshape(
+            batch, 3, self.cube_dim
+        )
+        goal = state[:, self.goal_slice]
+        goal_pos = state[:, self.goal_pos_slice]
+        return ee, gripper, cubes, goal, goal_pos
+
+    def _target_pose(
+        self, cubes: torch.Tensor, goal: torch.Tensor
+    ) -> torch.Tensor:
+        """Exact one-hot weighted target cube pose: (B, 3, D) -> (B, D)."""
+        return (goal.unsqueeze(-1) * cubes).sum(dim=1)
+
+    def forward(self, state: torch.Tensor) -> torch.Tensor:
+        """Return predicted action chunk of shape (B, chunk_size, action_dim)."""
+        ee, gripper, cubes, goal, goal_pos = self._split_state(state)
+        batch = state.shape[0]
+
+        # Shared cube tokens.
+        flat_cubes = cubes.reshape(batch * 3, self.cube_dim)
+        cube_tokens = self.cube_enc(flat_cubes).view(batch, 3, -1)
+
+        # Goal-conditioned fusion over the flattened cube tokens.
+        goal_query = self.goal_enc(goal)
+        z_attn = self.goal_cube_fusion(
+            torch.cat([goal_query, cube_tokens.flatten(1)], dim=1)
+        )
+
+        # Broadcast the goal context onto every cube token.
+        cube_tokens_updated = cube_tokens + z_attn.unsqueeze(1)
+        z_cube_branch = self.cube_fusion(cube_tokens_updated.flatten(1))
+
+        # Exact target position for robot-relative features.
+        target_pose = self._target_pose(cubes, goal)
+        target_pos = target_pose[:, :3]
+
+        ee_rel = ee - target_pos
+        z_robot = self.robot_enc(torch.cat([ee_rel, gripper], dim=1))
+
+        bin_rel = goal_pos - target_pos
+        fused = torch.cat([z_cube_branch, z_robot, bin_rel], dim=1)
+        hidden = self.fusion(fused)
+        return self.head(hidden).view(-1, self.chunk_size, self.action_dim)
+
+    def compute_loss(
+        self, state: torch.Tensor, action_chunk: torch.Tensor
+    ) -> torch.Tensor:
+        return torch.nn.functional.mse_loss(self.forward(state), action_chunk)
 
     def sample_actions(self, state: torch.Tensor) -> torch.Tensor:
-        raise NotImplementedError
-
-    def forward(self) -> torch.Tensor:
-        """Return predicted action chunk of shape (B, chunk_size, action_dim)."""
-        raise NotImplementedError
+        return self.forward(state)
 
 
 PolicyType: TypeAlias = Literal["obstacle", "multitask"]
@@ -107,6 +286,7 @@ def build_policy(
     chunk_size: int = 16,
     d_model: int = 128,
     depth: int = 2,
+    dropout: float=0.1
 ) -> BasePolicy:
     if policy_type == "obstacle":
         return ObstaclePolicy(
@@ -122,5 +302,9 @@ def build_policy(
             action_dim=action_dim,
             state_dim=state_dim,
             # TODO: Build with your chosen specifications
+            chunk_size=chunk_size,
+            d_model=d_model,
+            depth=depth,
+            dropout=dropout,
         )
     raise ValueError(f"Unknown policy type: {policy_type}")
