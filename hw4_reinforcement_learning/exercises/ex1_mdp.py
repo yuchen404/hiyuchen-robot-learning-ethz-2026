@@ -67,9 +67,9 @@ class PolicyIteration:
                     # 3. Sum over all actions to obtain new_v[s]
                     for prob, next_state, reward, done in self.env.P[s][a]:
                         qsa += prob * (reward + self.gamma * self.v[next_state])
-                
-                qsa_list.append(qsa)
-                
+
+                    qsa_list.append(self.pi[s][a] * qsa)
+
                 new_v[s] = sum(qsa_list)
                 max_diff = max(max_diff, abs(new_v[s] - self.v[s]))
 
