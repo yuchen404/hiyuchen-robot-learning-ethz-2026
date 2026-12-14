@@ -231,7 +231,8 @@ class DQN:
             # Hint:
             # - Use the target network for next-state values.
             # - DQN target: r + gamma * max_a' Q_target(s', a') * (1 - done)
-            q_targets = rewards + self.gamma * torch.max(self.target_q_net(next_states), dim=1, keepdim=True) * (1.0 - dones)
+            max_next_q = torch.max(self.target_q_net(next_states), dim=1, keepdim=True).values
+            q_targets = rewards + self.gamma * max_next_q * (1.0 - dones)
 
 
         # Compute DQN loss

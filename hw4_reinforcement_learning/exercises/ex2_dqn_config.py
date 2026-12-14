@@ -15,8 +15,8 @@ DQN_PARAMETERS = {
     # Replace the default values with your own choices.
     "lr": 1e-3,            # TODO
     "epsilon": 0.03,       # TODO
-    "target_update": 10,   # TODO
-    "hidden_dim": 128,     # TODO
+    "target_update": 300,   # TODO
+    "hidden_dim": 256,     # TODO
     
     # Fixed parameters
     "gamma": 0.99,
